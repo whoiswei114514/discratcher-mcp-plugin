@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate plugin manifest and Python syntax
+        shell: bash
+        run: |
+          python - << 'PY'
+          import json, py_compile
+          manifest = json.load(open('discratcher-plugin.json', encoding='utf-8'))
+          assert manifest['apiVersion'] == 1
+          assert manifest['id'] == 'discratcher-mcp-plugin'
+          assert len(manifest['actions']['custom']) >= 4
+          py_compile.compile('mcp_server.py', doraise=True)
+          py_compile.compile('plugin.py', doraise=True)
+          PY
+      - name: Run unit and transport tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File plugin.ps1 status | ConvertFrom-Json
+          if (-not $out.addonInstalled) { throw "plugin status smoke test failed" }
+      - name: Smoke test Unix runner
+        if: runner.os != 'Windows'
+        run: python3 plugin.py status

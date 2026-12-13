@@ -1,0 +1,73 @@
+{
+  "apiVersion": 1,
+  "id": "discratcher-mcp-plugin",
+  "name": "Discratcher MCP Server",
+  "nameZh": "Discratcher MCP 服務端外掛",
+  "version": "1.0.0",
+  "license": "GPL-3.0-or-later",
+  "author": "whoiswei114514",
+  "repository": "https://github.com/whoiswei114514/discratcher-mcp-plugin",
+  "description": "Standalone Model Context Protocol (stdio & Streamable HTTP) plugin for Discratcher, providing 32 AI tools for holographic optical design, live preview, calibration/burning, and external Schema v1 plugin management.",
+  "descriptionZh": "獨立的 Discratcher MCP（支援 stdio 與 Streamable HTTP）外掛，提供 32 項 AI 工具，涵蓋全息光學編輯、仿真預覽、光學顧問、ISO 匯出與刻錄，以及透過 MCP 安裝與管理第三方 Schema v1 外掛。",
+  "platforms": ["windows", "macos", "linux"],
+  "capabilities": ["mcp", "stdio", "streamableHttp", "pluginManager"],
+  "actions": {
+    "status": {
+      "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "status"],
+      "unix": ["python3", "plugin.py", "status"]
+    },
+    "launch": [
+      {
+        "id": "http-server",
+        "label": "Start MCP HTTP",
+        "labelZh": "啟動 MCP HTTP",
+        "command": {
+          "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "launch"],
+          "unix": ["python3", "plugin.py", "launch"]
+        }
+      }
+    ],
+    "custom": [
+      {
+        "id": "copy-stdio-config",
+        "label": "Copy stdio MCP Config",
+        "labelZh": "複製 stdio MCP 設定",
+        "refreshAfter": false,
+        "command": {
+          "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "copy-stdio-config"],
+          "unix": ["python3", "plugin.py", "copy-stdio-config"]
+        }
+      },
+      {
+        "id": "copy-http-config",
+        "label": "Copy HTTP MCP Config",
+        "labelZh": "複製 HTTP MCP 設定",
+          "refreshAfter": false,
+        "command": {
+          "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "copy-http-config"],
+          "unix": ["python3", "plugin.py", "copy-http-config"]
+        }
+      },
+      {
+        "id": "start-http",
+        "label": "Start MCP HTTP Daemon",
+        "labelZh": "背景啟動 MCP HTTP",
+        "refreshAfter": true,
+        "command": {
+          "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "start-http"],
+          "unix": ["python3", "plugin.py", "start-http"]
+        }
+      },
+      {
+        "id": "stop-http",
+        "label": "Stop MCP HTTP Daemon",
+        "labelZh": "停止 MCP HTTP",
+        "refreshAfter": true,
+        "command": {
+          "windows": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "plugin.ps1", "stop-http"],
+          "unix": ["python3", "plugin.py", "stop-http"]
+        }
+      }
+    ]
+  }
+}
