@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-GPLv3-NC-1.0
 """Cross-platform Schema v1 runner for discratcher-mcp-plugin (macOS / Linux)."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-GPLv3-NC-1.0
 """Standalone MCP server (stdio + Streamable HTTP) for Discratcher Local Bridge REST API."""
 
 from __future__ import annotations

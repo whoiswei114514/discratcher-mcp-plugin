@@ -4,7 +4,7 @@
   "name": "Discratcher MCP Server",
   "nameZh": "Discratcher MCP 服務端外掛",
   "version": "1.0.0",
-  "license": "GPL-3.0-or-later",
+  "license": "LicenseRef-GPLv3-NC-1.0",
   "author": "whoiswei114514",
   "repository": "https://github.com/whoiswei114514/discratcher-mcp-plugin",
   "description": "Standalone Model Context Protocol (stdio & Streamable HTTP) plugin for Discratcher, providing 32 AI tools for holographic optical design, live preview, calibration/burning, and external Schema v1 plugin management.",
