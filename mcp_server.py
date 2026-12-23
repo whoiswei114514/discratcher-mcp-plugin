@@ -284,6 +284,7 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "colour": _prop_schema("boolean", "Solve as full diffraction colour picture."),
                 "exposure": _prop_schema("number", "Target brightness scale."),
                 "colourSolver": _prop_schema("string", "enhanced or original."),
+                "spin": _prop_schema("boolean", "Enable full 360-degree spin solving for colour pictures."),
                 "deadZoneFill": _prop_schema("string", "background or spinFill."),
                 "sourceKey": _prop_schema("string", "Live-sync key."),
                 "liveUpdate": _prop_schema("boolean", "Update existing item matching sourceKey."),
@@ -317,7 +318,7 @@ def mcp_tools_list() -> list[dict[str, Any]]:
             "Patch properties of an existing model or picture/sequence item by id.",
             {
                 "id": _prop_schema("string", "Target item ID."),
-                "patch": _prop_schema("object", "Fields to patch (name, visible, colour, mode, tiltDeg, exposure, multiplex, hogelMode, frames, etc.)."),
+                "patch": _prop_schema("object", "Fields to patch (name, visible, colour, mode, tiltDeg, exposure, spin, colourSolver, deadZoneFill, multiplex, hogelMode, frames, etc.)."),
             },
             ["id", "patch"],
         ),
