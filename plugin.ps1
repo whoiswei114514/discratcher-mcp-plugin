@@ -23,10 +23,13 @@ function Write-JsonOut([hashtable]$Data) {
 }
 
 function Find-Python {
-    foreach ($candidate in @("python3", "python", "py")) {
-        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($cmd) {
-            return $cmd.Source
+    foreach ($candidate in @("python3.exe", "python.exe", "py.exe")) {
+        foreach ($dir in ($env:PATH -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+            $cand = Join-Path $dir.Trim('"') $candidate
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                return $cand
+            }
         }
     }
     return $null
