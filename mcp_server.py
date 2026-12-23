@@ -1,25 +1,64 @@
 # SPDX-License-Identifier: LicenseRef-GPLv3-NC-1.0
-"""Standalone MCP server (stdio + Streamable HTTP) for Discratcher Local Bridge REST API."""
+"""Standalone MCP server (stdio + Streamable HTTP) for Discratcher Local Bridge REST API.
+
+Dynamically discovers plugin-declared MCP tools, parameter extensions, and resources from
+enabled Schema v1 plugins (`uiPanels` auto-derivation + explicit `mcp` manifest declarations)
+as specified in Discratcher `docs/PLUGIN_SPEC.md`.
+"""
 
 from __future__ import annotations
 
 import argparse
+import copy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 SERVER_NAME = "discratcher-mcp-plugin"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 47831
 DEFAULT_BRIDGE_PORTS = range(47821, 47831)
 APP_ID = "dev.popcornboom.discratcher"
+PLUGIN_CACHE_TTL_SEC = 2.0
+
+_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+_BRIDGE_HTTP_ALLOWED_PREFIXES = (
+    "/status",
+    "/scene",
+    "/presets",
+    "/drives",
+    "/advisor",
+    "/render-preview",
+    "/export-iso",
+    "/burn/",
+    "/import/",
+    "/plugins/importers",
+    "/plugins/import-file",
+)
+_SLOT_TOOL_TARGETS: dict[str, list[tuple[str, str]]] = {
+    "model": [("discratcher_import_model", "properties"), ("discratcher_update_item", "patch")],
+    "picture": [("discratcher_import_picture", "properties"), ("discratcher_update_item", "patch")],
+    "animation": [("discratcher_import_sequence", "properties"), ("discratcher_update_item", "patch")],
+    "sceneLighting": [("discratcher_set_params", "properties"), ("discratcher_set_lighting", "properties")],
+}
+_PLUGIN_MUTATING_TOOLS = frozenset(
+    {
+        "discratcher_install_plugin",
+        "discratcher_update_plugin",
+        "discratcher_remove_plugin",
+        "discratcher_set_plugin_enabled",
+        "discratcher_refresh_plugin_status",
+    }
+)
 
 
 class BridgeError(RuntimeError):
@@ -159,8 +198,8 @@ def _tool(
     return {"name": name, "description": description, "inputSchema": schema}
 
 
-def mcp_tools_list() -> list[dict[str, Any]]:
-    """Return the 32 MCP tools exposed by discratcher-mcp-plugin."""
+def _core_tools_list() -> list[dict[str, Any]]:
+    """Return the 32 built-in core MCP tools with no hardcoded plugin-specific parameters."""
     return [
         # ---- 22 Core Discratcher Design / Advisor / ISO / Burn tools ----
         _tool(
@@ -174,21 +213,21 @@ def mcp_tools_list() -> list[dict[str, Any]]:
         ),
         _tool(
             "discratcher_optical_advisor",
-            "Evaluate holographic viewing geometry, diffraction usable zones, glare bands, eyeOffsetMm (phone-flash geometry), and parameter recommendations.",
+            "Evaluate holographic viewing geometry, diffraction usable zones, glare bands, and parameter recommendations.",
             {
                 "designDir": _prop_schema("string", "Optional saved design folder; defaults to active scene."),
                 "presetId": _prop_schema("string", "Optional DVD calibration preset ID."),
                 "discSizeCm": _prop_schema("integer", "Disc diameter (12 or 8 cm).", enum=[8, 12]),
                 "lampMm": _prop_schema("array", "Lamp [x, y, z] in mm."),
                 "distanceMm": _prop_schema("number", "Viewer distance in mm (150..600)."),
-                "goal": _prop_schema("string", "Optimization goal (e.g. flash, depth, colour, animation)."),
+                "goal": _prop_schema("string", "Optimization goal (e.g. depth, colour, animation)."),
                 "viewCount": _prop_schema("integer", "Target view count for parallax/animation."),
                 "frameCount": _prop_schema("integer", "Number of animation frames."),
             },
         ),
         _tool(
             "discratcher_render_preview",
-            "Solve the active (or saved) scene with disc-core's physical diffraction solver and render a simulated disc preview PNG, returning luminance diagnostics and (by default) an MCP image content block.",
+            "Solve the active (or saved) scene and render a simulated disc preview PNG, returning luminance diagnostics and (by default) an MCP image content block.",
             {
                 "designDir": _prop_schema("string", "Optional saved design folder; defaults to active scene."),
                 "presetId": _prop_schema("string", "Optional DVD calibration preset ID."),
@@ -214,7 +253,7 @@ def mcp_tools_list() -> list[dict[str, Any]]:
         ),
         _tool(
             "discratcher_set_params",
-            "Update global HoloScene / carving parameters in the live editor (lampMm, distanceMm, eyeOffsetMm, fiducial, chromaWeight, exposure, discSizeCm, volumeLabel, deadZoneCarriers, servoSafeDither, maxDarkDutyCycle, positionId, etc.).",
+            "Update global HoloScene / carving parameters in the live editor (plus any active plugin extension fields).",
             {
                 "discSizeCm": _prop_schema("number", "Disc diameter (12 or 8)."),
                 "name": _prop_schema("string", "Design title."),
@@ -222,12 +261,8 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "deadZoneCarriers": _prop_schema("boolean", "Enable experimental dead-zone colour carriers."),
                 "lampMm": _prop_schema("array", "Lamp [x, y, z] in mm."),
                 "distanceMm": _prop_schema("number", "Viewer distance in mm."),
-                "eyeOffsetMm": _prop_schema("array", "Eye [x, y] offset in mm."),
-                "fiducial": _prop_schema("boolean", "Add rim lamp azimuth fiducial."),
                 "chromaWeight": _prop_schema("number", "Global chroma weight."),
                 "exposure": _prop_schema("number", "Global colour exposure."),
-                "servoSafeDither": _prop_schema("boolean", "Enable servo-safe duty dithering."),
-                "maxDarkDutyCycle": _prop_schema("number", "Max dark duty cycle (0.50..0.85)."),
             },
         ),
         _tool(
@@ -263,7 +298,6 @@ def mcp_tools_list() -> list[dict[str, Any]]:
             {
                 "path": _prop_schema("string", "Path to .glb, .gltf, or .obj file."),
                 "name": _prop_schema("string", "Display name."),
-                "colour": _prop_schema("boolean", "Preserve model vertex/texture colours."),
                 "mode": _prop_schema("string", "real or transform."),
                 "tiltDeg": _prop_schema("number", "Tilt span for transform mode."),
                 "positionMm": _prop_schema("array", "[x, y, z] position in mm."),
@@ -283,9 +317,6 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "name": _prop_schema("string", "Display name."),
                 "colour": _prop_schema("boolean", "Solve as full diffraction colour picture."),
                 "exposure": _prop_schema("number", "Target brightness scale."),
-                "colourSolver": _prop_schema("string", "enhanced or original."),
-                "spin": _prop_schema("boolean", "Enable full 360-degree spin solving for colour pictures."),
-                "deadZoneFill": _prop_schema("string", "background or spinFill."),
                 "sourceKey": _prop_schema("string", "Live-sync key."),
                 "liveUpdate": _prop_schema("boolean", "Update existing item matching sourceKey."),
                 "focusWindow": _prop_schema("boolean", "Focus Discratcher window after import."),
@@ -302,12 +333,6 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "colour": _prop_schema("boolean", "Solve sequence frames in colour."),
                 "tiltDeg": _prop_schema("number", "Tilt span in degrees."),
                 "exposure": _prop_schema("number", "Target brightness scale."),
-                "multiplex": _prop_schema("string", "angle, radialStrips, hogelGrid, or sectors."),
-                "hogelMode": _prop_schema("string", "Spatial Hogel mode for hogelGrid/radialStrips: uniform (full disc) or adaptive (diff regions only)."),
-                "stripWidthMm": _prop_schema("number", "Strip/hogel cell width in mm."),
-                "suppression": _prop_schema("number", "Off-angle dark suppression weight."),
-                "spin": _prop_schema("boolean", "360-degree spin solving."),
-                "deadZoneFill": _prop_schema("string", "background or spinFill."),
                 "sourceKey": _prop_schema("string", "Live-sync key."),
                 "liveUpdate": _prop_schema("boolean", "Update existing item matching sourceKey."),
                 "focusWindow": _prop_schema("boolean", "Focus Discratcher window."),
@@ -318,7 +343,12 @@ def mcp_tools_list() -> list[dict[str, Any]]:
             "Patch properties of an existing model or picture/sequence item by id.",
             {
                 "id": _prop_schema("string", "Target item ID."),
-                "patch": _prop_schema("object", "Fields to patch (name, visible, colour, mode, tiltDeg, exposure, spin, colourSolver, deadZoneFill, multiplex, hogelMode, frames, etc.)."),
+                "patch": {
+                    "type": "object",
+                    "description": "Fields to patch (name, visible, colour, mode, tiltDeg, exposure, frames, plus active plugin extension fields).",
+                    "properties": {},
+                    "additionalProperties": True,
+                },
             },
             ["id", "patch"],
         ),
@@ -340,12 +370,10 @@ def mcp_tools_list() -> list[dict[str, Any]]:
         ),
         _tool(
             "discratcher_set_lighting",
-            "Set scene lighting and camera viewing parameters (lampMm, distanceMm, eyeOffsetMm, fiducial, chromaWeight, exposure).",
+            "Set scene lighting and camera viewing parameters (lampMm, distanceMm, chromaWeight, exposure, plus active plugin extension fields).",
             {
                 "lampMm": _prop_schema("array", "Lamp [x, y, z] in mm."),
                 "distanceMm": _prop_schema("number", "Viewing distance in mm."),
-                "eyeOffsetMm": _prop_schema("array", "Eye [x, y] offset in mm."),
-                "fiducial": _prop_schema("boolean", "Write rim lamp azimuth fiducial."),
                 "chromaWeight": _prop_schema("number", "Chroma balance weight."),
                 "exposure": _prop_schema("number", "Exposure multiplier."),
             },
@@ -379,8 +407,6 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "chromaWeight": _prop_schema("number", "Override chroma weight."),
                 "exposure": _prop_schema("number", "Override exposure."),
                 "grid": _prop_schema("integer", "Solve grid resolution (64..1024)."),
-                "servoSafeDither": _prop_schema("boolean", "Enable servo-safe dithering (default true)."),
-                "maxDarkDutyCycle": _prop_schema("number", "Max dark duty cycle (default 0.65)."),
             },
             ["outputIsoPath"],
         ),
@@ -405,7 +431,7 @@ def mcp_tools_list() -> list[dict[str, Any]]:
         # ---- 10 Schema v1 External Plugin Management tools ----
         _tool(
             "discratcher_list_plugins",
-            "List all installed external Schema v1 plugins, including enabled state, host detection, addons, actions, and importers.",
+            "List all installed external Schema v1 plugins, including enabled state, host detection, addons, actions, importers, and declarative mcp specs.",
             {"refreshStatus": _prop_schema("boolean", "If true, probe runtime status for every plugin.")},
         ),
         _tool(
@@ -472,12 +498,13 @@ def mcp_tools_list() -> list[dict[str, Any]]:
                 "target": _prop_schema("string", "Launch target ID (for actions.launch)."),
                 "actionId": _prop_schema("string", "Custom action ID (for actions.custom)."),
                 "kind": _prop_schema("string", "Explicit action kind: 'launch' (default) or 'custom'.", enum=["launch", "custom"]),
+                "args": _prop_schema("object", "Optional JSON arguments passed via DISCRATCHER_ACTION_ARGS_JSON when kind='custom'."),
             },
             ["id"],
         ),
         _tool(
             "discratcher_import_plugin_file",
-            "List registered plugin file importers (when filePath is omitted) or import a third-party project file (e.g. .blend) via an enabled Schema v1 plugin importer.",
+            "List registered plugin file importers (when filePath is omitted) or import a third-party project file via an enabled Schema v1 plugin importer.",
             {
                 "filePath": _prop_schema("string", "Path to input file to convert/import; omit to list registered importers."),
                 "options": _prop_schema("object", "Optional importer-specific JSON options passed via DISCRATCHER_IMPORT_OPTIONS_JSON."),
@@ -486,7 +513,10 @@ def mcp_tools_list() -> list[dict[str, Any]]:
     ]
 
 
-def mcp_resources_list() -> list[dict[str, Any]]:
+_CORE_TOOL_NAMES = frozenset(t["name"] for t in _core_tools_list())
+
+
+def _core_resources_list() -> list[dict[str, Any]]:
     return [
         {
             "uri": "discratcher://status",
@@ -509,35 +539,338 @@ def mcp_resources_list() -> list[dict[str, Any]]:
         {
             "uri": "discratcher://parameters",
             "name": "Optical Parameter Reference",
-            "description": "Valid ranges and defaults for lamp geometry, phone flash geometry, colour solvers, sequence multiplexing, and servo-safe burn flags.",
+            "description": "Core Discratcher parameters merged dynamically with active plugin extensions.",
             "mimeType": "application/json",
         },
         {
             "uri": "discratcher://plugins",
             "name": "Installed External Plugins",
-            "description": "Live inventory of Schema v1 plugins, statuses, actions, and file importers.",
+            "description": "Live inventory of Schema v1 plugins, statuses, actions, importers, and mcp declarations.",
             "mimeType": "application/json",
         },
     ]
 
 
-PARAMETERS_DOC = {
+CORE_PARAMETERS_DOC: dict[str, Any] = {
     "discSizeCm": [12, 8],
     "lampPresets": {
         "held": [0.0, 260.0, 260.0],
         "overhead": [0.0, 150.0, 400.0],
-        "flash": {"lampMm": [0.0, 200.0, 350.0], "eyeOffsetMm": [0.0, 70.0], "distanceMm": 350.0},
     },
-    "sequenceMultiplex": ["angle", "radialStrips", "hogelGrid", "sectors"],
-    "hogelMode": ["uniform", "adaptive"],
-    "colourSolver": ["enhanced", "original"],
-    "deadZoneFill": ["background", "spinFill"],
     "deadZoneCarriers": "boolean (experimental Scene option enabling dead-zone colour carriers)",
-    "burnSafety": {
-        "servoSafeDither": {"type": "boolean", "default": True},
-        "maxDarkDutyCycle": {"type": "number", "range": [0.5, 0.85], "default": 0.65},
-    },
 }
+PARAMETERS_DOC = CORE_PARAMETERS_DOC
+
+
+def _extract_plugin_mcp(plugin_info: dict[str, Any]) -> dict[str, Any]:
+    """Read manifest.mcp from PluginInfo, falling back to local discratcher-plugin.json for older hosts."""
+    manifest = plugin_info.get("manifest")
+    if isinstance(manifest, dict) and isinstance(manifest.get("mcp"), dict):
+        return manifest["mcp"]
+    install_dir = plugin_info.get("installDir")
+    if isinstance(install_dir, str) and install_dir.strip():
+        manifest_path = os.path.join(install_dir, "discratcher-plugin.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict) and isinstance(raw.get("mcp"), dict):
+                    return raw["mcp"]
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
+def _plugin_priority(manifest: dict[str, Any]) -> int:
+    prios: list[int] = [50]
+    for key in ("holoSolver", "burnBackend"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict) and isinstance(sec.get("priority"), (int, float)):
+            prios.append(int(sec["priority"]))
+    return max(prios)
+
+
+def _active_plugin_records(plugins: list[dict[str, Any]] | None) -> list[tuple[int, str, dict[str, Any], dict[str, Any]]]:
+    """Return enabled, platform-supported non-MCP plugins sorted by (-priority, plugin_id)."""
+    if not isinstance(plugins, list):
+        return []
+    records: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+    for info in plugins:
+        if not isinstance(info, dict):
+            continue
+        if info.get("enabled") is False or info.get("platformSupported") is False:
+            continue
+        manifest = info.get("manifest")
+        if not isinstance(manifest, dict):
+            continue
+        plugin_id = manifest.get("id")
+        if not isinstance(plugin_id, str) or not plugin_id or plugin_id == SERVER_NAME:
+            continue
+        records.append((_plugin_priority(manifest), plugin_id, manifest, _extract_plugin_mcp(info)))
+    records.sort(key=lambda item: (-item[0], item[1]))
+    return records
+
+
+def _infer_option_json_type(values: list[Any]) -> str | None:
+    if not values:
+        return None
+    if all(isinstance(v, bool) for v in values):
+        return "boolean"
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+        return "integer"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "number"
+    if all(isinstance(v, str) for v in values):
+        return "string"
+    return None
+
+
+def _derive_control_schema(ctrl: dict[str, Any], plugin_id: str) -> tuple[dict[str, Any], Any] | None:
+    ctype = ctrl.get("type")
+    field = ctrl.get("field")
+    if not isinstance(field, str) or not field or field.startswith("_"):
+        return None
+    label = str(ctrl.get("label") or field)
+    help_text = str(ctrl.get("help") or "").strip()
+    desc = f"{label}. {help_text}" if help_text else label
+    if plugin_id not in desc:
+        desc = f"{desc} [plugin: {plugin_id}]"
+
+    param_meta: dict[str, Any] = {"type": ctype, "pluginId": plugin_id}
+    if "default" in ctrl:
+        param_meta["default"] = copy.deepcopy(ctrl["default"])
+
+    if ctype == "toggle":
+        schema = _prop_schema("boolean", desc)
+        if isinstance(ctrl.get("default"), bool):
+            schema["default"] = ctrl["default"]
+        return schema, param_meta
+    if ctype == "slider":
+        schema = _prop_schema("number", desc)
+        if isinstance(ctrl.get("min"), (int, float)) and not isinstance(ctrl.get("min"), bool):
+            schema["minimum"] = ctrl["min"]
+            param_meta["min"] = ctrl["min"]
+        if isinstance(ctrl.get("max"), (int, float)) and not isinstance(ctrl.get("max"), bool):
+            schema["maximum"] = ctrl["max"]
+            param_meta["max"] = ctrl["max"]
+        if isinstance(ctrl.get("default"), (int, float)) and not isinstance(ctrl.get("default"), bool):
+            schema["default"] = ctrl["default"]
+        return schema, param_meta
+    if ctype == "vec2":
+        schema: dict[str, Any] = {
+            "type": "array",
+            "description": desc,
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
+        }
+        if isinstance(ctrl.get("default"), list):
+            schema["default"] = copy.deepcopy(ctrl["default"])
+        return schema, param_meta
+    if ctype in ("segmented", "select"):
+        options = ctrl.get("options") if isinstance(ctrl.get("options"), list) else []
+        values = [opt["value"] for opt in options if isinstance(opt, dict) and "value" in opt]
+        inferred = _infer_option_json_type(values)
+        opt_descs = []
+        for opt in options:
+            if not isinstance(opt, dict) or "value" not in opt:
+                continue
+            olabel = str(opt.get("label") or opt["value"])
+            opt_descs.append(f"{opt['value']} ({olabel})")
+        full_desc = f"{desc} Options: {', '.join(opt_descs)}." if opt_descs else desc
+        schema = {"description": full_desc}
+        if inferred:
+            schema["type"] = inferred
+        if values:
+            schema["enum"] = copy.deepcopy(values)
+            param_meta["options"] = copy.deepcopy(values)
+        if "default" in ctrl:
+            schema["default"] = copy.deepcopy(ctrl["default"])
+        return schema, param_meta
+    return None
+
+
+def _validate_bridge_http_path(path: Any) -> str:
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise BridgeError(f"Invalid bridgeHttp path '{path}': must start with '/'")
+    if ".." in path or "\\" in path or "?" in path or "#" in path or "://" in path:
+        raise BridgeError(f"Rejected unsafe bridgeHttp path '{path}'")
+    if not any(path == p or path.startswith(p) for p in _BRIDGE_HTTP_ALLOWED_PREFIXES):
+        raise BridgeError(f"bridgeHttp path '{path}' is not in the allowlist")
+    return path
+
+
+def compile_plugin_mcp(
+    plugins: list[dict[str, Any]] | None,
+) -> tuple[
+    list[dict[str, Any]],
+    dict[str, tuple[str, dict[str, Any]]],
+    list[dict[str, Any]],
+    dict[str, tuple[str, dict[str, Any]]],
+    dict[str, Any],
+]:
+    """Merge core MCP surface with active plugin uiPanels auto-derivation and explicit mcp declarations."""
+    tools = _core_tools_list()
+    tool_by_name = {t["name"]: t for t in tools}
+    tool_dispatch: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    resources = _core_resources_list()
+    resource_uris = {r["uri"] for r in resources}
+    resource_sources: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    parameters_doc = copy.deepcopy(CORE_PARAMETERS_DOC)
+    extensions_params: dict[str, Any] = {}
+    slots_params: dict[str, dict[str, Any]] = {}
+
+    for _prio, plugin_id, manifest, mcp_decl in _active_plugin_records(plugins):
+        # Layer 1: zero-boilerplate auto-derivation from uiPanels
+        if mcp_decl.get("autoDeriveFromUiPanels") is not False:
+            panels = manifest.get("uiPanels")
+            if isinstance(panels, list):
+                for panel in panels:
+                    if not isinstance(panel, dict):
+                        continue
+                    slot = panel.get("slot")
+                    targets = _SLOT_TOOL_TARGETS.get(slot) if isinstance(slot, str) else None
+                    controls = panel.get("controls")
+                    if not isinstance(controls, list):
+                        continue
+                    for ctrl in controls:
+                        if not isinstance(ctrl, dict):
+                            continue
+                        if ctrl.get("type") == "presetButtons":
+                            if slot == "sceneLighting" and isinstance(ctrl.get("buttons"), list):
+                                presets = parameters_doc.setdefault("lampPresets", {})
+                                for btn in ctrl["buttons"]:
+                                    if isinstance(btn, dict) and isinstance(btn.get("id"), str) and isinstance(btn.get("patch"), dict):
+                                        presets.setdefault(btn["id"], copy.deepcopy(btn["patch"]))
+                            continue
+                        derived = _derive_control_schema(ctrl, plugin_id)
+                        if not derived:
+                            continue
+                        schema, param_meta = derived
+                        field = ctrl["field"]
+                        if isinstance(slot, str):
+                            slots_params.setdefault(slot, {}).setdefault(field, param_meta)
+                        if not targets:
+                            continue
+                        for tname, location in targets:
+                            tool = tool_by_name.get(tname)
+                            if not tool:
+                                continue
+                            if location == "properties":
+                                tool["inputSchema"].setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
+                            elif location == "patch":
+                                patch_obj = tool["inputSchema"].setdefault("properties", {}).setdefault(
+                                    "patch", {"type": "object", "properties": {}, "additionalProperties": True}
+                                )
+                                patch_obj.setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
+
+        # Layer 2a: explicit toolExtensions
+        tool_exts = mcp_decl.get("toolExtensions")
+        if isinstance(tool_exts, dict):
+            for tname, ext in tool_exts.items():
+                tool = tool_by_name.get(tname)
+                if not tool or not isinstance(ext, dict):
+                    continue
+                desc_append = ext.get("descriptionAppend")
+                if isinstance(desc_append, str) and desc_append.strip():
+                    sep = "" if tool["description"].endswith((" ", "\n")) else " "
+                    tool["description"] = f"{tool['description']}{sep}{desc_append.strip()}"
+                ext_props = ext.get("properties")
+                if isinstance(ext_props, dict):
+                    dest = tool["inputSchema"].setdefault("properties", {})
+                    for pk, pv in ext_props.items():
+                        if isinstance(pk, str) and isinstance(pv, dict):
+                            dest.setdefault(pk, copy.deepcopy(pv))
+                patch_props = ext.get("patchProperties")
+                if isinstance(patch_props, dict):
+                    patch_obj = tool["inputSchema"].setdefault("properties", {}).setdefault(
+                        "patch", {"type": "object", "properties": {}, "additionalProperties": True}
+                    )
+                    dest = patch_obj.setdefault("properties", {})
+                    for pk, pv in patch_props.items():
+                        if isinstance(pk, str) and isinstance(pv, dict):
+                            dest.setdefault(pk, copy.deepcopy(pv))
+
+        # Layer 2b: explicit parameters
+        ext_params = mcp_decl.get("parameters")
+        if isinstance(ext_params, dict) and ext_params:
+            extensions_params[plugin_id] = copy.deepcopy(ext_params)
+
+        # Layer 2c: explicit custom tools
+        declared_tools = mcp_decl.get("tools")
+        if isinstance(declared_tools, list):
+            for spec in declared_tools:
+                if not isinstance(spec, dict):
+                    continue
+                tname = spec.get("name")
+                dispatch = spec.get("dispatch")
+                if not isinstance(tname, str) or not _TOOL_NAME_RE.match(tname):
+                    continue
+                if tname in _CORE_TOOL_NAMES or tname in tool_dispatch:
+                    continue
+                if not isinstance(dispatch, dict) or not isinstance(dispatch.get("kind"), str):
+                    continue
+                if dispatch["kind"] == "bridgeHttp":
+                    try:
+                        _validate_bridge_http_path(dispatch.get("path"))
+                    except BridgeError:
+                        continue
+                desc = str(spec.get("description") or f"Plugin tool {tname}.").strip()
+                if plugin_id not in desc:
+                    desc = f"{desc} [plugin: {plugin_id}]"
+                raw_schema = spec.get("inputSchema")
+                if isinstance(raw_schema, dict):
+                    input_schema = copy.deepcopy(raw_schema)
+                    input_schema.setdefault("type", "object")
+                    input_schema.setdefault("properties", {})
+                else:
+                    input_schema = {"type": "object", "properties": {}, "additionalProperties": True}
+                tool_entry = {"name": tname, "description": desc, "inputSchema": input_schema}
+                tools.append(tool_entry)
+                tool_by_name[tname] = tool_entry
+                tool_dispatch[tname] = (plugin_id, copy.deepcopy(dispatch))
+
+        # Layer 2d: explicit resources
+        declared_resources = mcp_decl.get("resources")
+        if isinstance(declared_resources, list):
+            uri_prefix = f"discratcher://plugin/{plugin_id}/"
+            for spec in declared_resources:
+                if not isinstance(spec, dict):
+                    continue
+                uri = spec.get("uri")
+                source = spec.get("source")
+                if not isinstance(uri, str) or not uri.startswith(uri_prefix) or uri in resource_uris:
+                    continue
+                if not isinstance(source, dict) or source.get("kind") not in ("inline", "pluginAction"):
+                    continue
+                res_entry = {
+                    "uri": uri,
+                    "name": str(spec.get("name") or uri.rsplit("/", 1)[-1]),
+                    "description": str(spec.get("description") or f"Resource from {plugin_id}."),
+                    "mimeType": str(spec.get("mimeType") or "application/json"),
+                }
+                resources.append(res_entry)
+                resource_uris.add(uri)
+                resource_sources[uri] = (plugin_id, copy.deepcopy(source))
+
+    if slots_params:
+        parameters_doc["slots"] = slots_params
+    if extensions_params:
+        parameters_doc["extensions"] = extensions_params
+
+    return tools, tool_dispatch, resources, resource_sources, parameters_doc
+
+
+def mcp_tools_list(plugins: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Return core tools plus any tools/extensions dynamically derived from active plugins."""
+    return compile_plugin_mcp(plugins)[0]
+
+
+def mcp_resources_list(plugins: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Return core resources plus any resources declared by active plugins."""
+    return compile_plugin_mcp(plugins)[2]
 
 
 class DiscratcherMcpServer:
@@ -545,29 +878,184 @@ class DiscratcherMcpServer:
 
     def __init__(self, client: BridgeClient | None = None) -> None:
         self.client = client or BridgeClient()
+        self._plugin_cache_at: float = 0.0
+        self._plugin_cache: list[dict[str, Any]] | None = None
+
+    def invalidate_plugin_cache(self) -> None:
+        self._plugin_cache_at = 0.0
+        self._plugin_cache = None
+
+    def _fetch_plugins(self, allow_offline: bool = True) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._plugin_cache is not None and (now - self._plugin_cache_at) < PLUGIN_CACHE_TTL_SEC:
+            return self._plugin_cache
+        try:
+            data = self.client.request("GET", "/plugins", timeout=5.0)
+        except BridgeError:
+            if allow_offline:
+                return []
+            raise
+        if not isinstance(data, list):
+            return []
+        self._plugin_cache = data
+        self._plugin_cache_at = now
+        return data
+
+    def _compiled(self, allow_offline: bool = True):
+        return compile_plugin_mcp(self._fetch_plugins(allow_offline=allow_offline))
 
     def read_resource(self, uri: str) -> list[dict[str, Any]]:
         if uri == "discratcher://status":
-            data = self.client.request("GET", "/status")
+            data: Any = self.client.request("GET", "/status")
+            mime = "application/json"
         elif uri == "discratcher://scene":
             data = self.client.request("GET", "/scene")
+            mime = "application/json"
         elif uri == "discratcher://presets":
             data = self.client.request("GET", "/presets")
+            mime = "application/json"
         elif uri == "discratcher://plugins":
             data = self.client.request("GET", "/plugins")
+            mime = "application/json"
         elif uri == "discratcher://parameters":
-            data = PARAMETERS_DOC
+            data = self._compiled(allow_offline=True)[4]
+            mime = "application/json"
         else:
-            raise BridgeError(f"Unknown resource URI: {uri}")
+            _tools, _td, resources, resource_sources, _params = self._compiled(allow_offline=True)
+            binding = resource_sources.get(uri)
+            if binding is None:
+                raise BridgeError(f"Unknown resource URI: {uri}")
+            plugin_id, source = binding
+            res_meta = next((r for r in resources if r["uri"] == uri), {})
+            mime = str(res_meta.get("mimeType") or "application/json")
+            kind = source.get("kind")
+            if kind == "inline":
+                if "data" in source:
+                    data = source["data"]
+                else:
+                    return [
+                        {
+                            "uri": uri,
+                            "mimeType": mime,
+                            "text": str(source.get("text") or ""),
+                        }
+                    ]
+            elif kind == "pluginAction":
+                action_id = source.get("actionId")
+                if not isinstance(action_id, str) or not action_id:
+                    raise BridgeError(f"Plugin resource '{uri}' missing actionId")
+                timeout = float(source.get("timeoutSec") or 60.0)
+                data = self.client.request(
+                    "POST",
+                    "/plugins/action",
+                    {"id": plugin_id, "actionId": action_id},
+                    timeout=timeout,
+                )
+            else:
+                raise BridgeError(f"Unsupported plugin resource source kind '{kind}' for {uri}")
         return [
             {
                 "uri": uri,
-                "mimeType": "application/json",
+                "mimeType": mime,
                 "text": json.dumps(data, ensure_ascii=False, indent=2),
             }
         ]
 
+    def _dispatch_plugin_tool(
+        self,
+        plugin_id: str,
+        dispatch: dict[str, Any],
+        args: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        kind = dispatch.get("kind")
+        if kind == "pluginAction":
+            action_id = dispatch.get("actionId")
+            if not isinstance(action_id, str) or not action_id:
+                raise BridgeError(f"Plugin tool on '{plugin_id}' missing dispatch.actionId")
+            timeout = float(dispatch.get("timeoutSec") or 120.0)
+            payload: dict[str, Any] = {"id": plugin_id, "actionId": action_id}
+            if args:
+                payload["args"] = args
+            return self._json_content(self.client.request("POST", "/plugins/action", payload, timeout=timeout))
+
+        if kind == "pluginLaunch":
+            target = dispatch.get("target") or "default"
+            if not isinstance(target, str):
+                raise BridgeError(f"Plugin tool on '{plugin_id}' has invalid dispatch.target")
+            return self._json_content(
+                self.client.request("POST", "/plugins/launch", {"id": plugin_id, "target": target})
+            )
+
+        if kind == "fileImport":
+            file_arg = str(dispatch.get("filePathArg") or "filePath")
+            file_path = args.get(file_arg)
+            if not isinstance(file_path, str) or not file_path.strip():
+                raise BridgeError(f"Missing required '{file_arg}' argument for plugin file import")
+            default_opts = dispatch.get("defaultOptions")
+            merged_opts: dict[str, Any] = copy.deepcopy(default_opts) if isinstance(default_opts, dict) else {}
+            if isinstance(args.get("options"), dict):
+                merged_opts.update(args["options"])
+            payload = {"filePath": file_path}
+            if merged_opts:
+                payload["options"] = merged_opts
+            return self._json_content(self.client.request("POST", "/plugins/import-file", payload, timeout=300.0))
+
+        if kind == "sceneCommand":
+            op = dispatch.get("op")
+            if not isinstance(op, str) or not op:
+                raise BridgeError(f"Plugin tool on '{plugin_id}' missing dispatch.op")
+            defaults = dispatch.get("defaults")
+            payload = copy.deepcopy(defaults) if isinstance(defaults, dict) else {}
+            payload.update(args)
+            payload["op"] = op
+            return self._json_content(self.client.request("POST", "/scene/command", payload))
+
+        if kind == "bridgeHttp":
+            method = str(dispatch.get("method") or "POST").upper()
+            if method not in ("GET", "POST"):
+                raise BridgeError(f"Unsupported bridgeHttp method '{method}'")
+            path = _validate_bridge_http_path(dispatch.get("path"))
+            timeout = float(dispatch.get("timeoutSec") or 120.0)
+            defaults = dispatch.get("defaults")
+            if method == "GET":
+                res = self.client.request("GET", path, timeout=timeout)
+            else:
+                payload = copy.deepcopy(defaults) if isinstance(defaults, dict) else {}
+                payload.update(args)
+                res = self.client.request("POST", path, payload, timeout=timeout)
+            if path == "/render-preview" and isinstance(res, dict) and "pngBase64" in res:
+                return self._preview_content(res)
+            return self._json_content(res)
+
+        raise BridgeError(f"Unsupported plugin tool dispatch kind '{kind}'")
+
+    @staticmethod
+    def _preview_content(res: dict[str, Any]) -> list[dict[str, Any]]:
+        data = dict(res)
+        b64 = data.pop("pngBase64", None)
+        blocks: list[dict[str, Any]] = [
+            {"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)},
+        ]
+        if b64:
+            blocks.append({"type": "image", "data": b64, "mimeType": "image/png"})
+        return blocks
+
     def call_tool(self, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
+        if name in _PLUGIN_MUTATING_TOOLS:
+            try:
+                return self._call_core_tool(name, args)
+            finally:
+                self.invalidate_plugin_cache()
+        if name in _CORE_TOOL_NAMES:
+            return self._call_core_tool(name, args)
+        _tools, tool_dispatch, _res, _rs, _params = self._compiled(allow_offline=True)
+        binding = tool_dispatch.get(name)
+        if binding is None:
+            raise KeyError(name)
+        plugin_id, dispatch = binding
+        return self._dispatch_plugin_tool(plugin_id, dispatch, args)
+
+    def _call_core_tool(self, name: str, args: dict[str, Any]) -> list[dict[str, Any]]:
         if name == "discratcher_status":
             return self._json_content(self.client.request("GET", "/status"))
         if name == "discratcher_get_scene":
@@ -583,13 +1071,7 @@ class DiscratcherMcpServer:
         if name == "discratcher_render_preview":
             res = self.client.request("POST", "/render-preview", args)
             if isinstance(res, dict) and "pngBase64" in res:
-                b64 = res.pop("pngBase64")
-                blocks = [
-                    {"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)},
-                ]
-                if b64:
-                    blocks.append({"type": "image", "data": b64, "mimeType": "image/png"})
-                return blocks
+                return self._preview_content(res)
             return self._json_content(res)
         if name in (
             "discratcher_new_design",
@@ -661,9 +1143,10 @@ class DiscratcherMcpServer:
                 action_id = args.get("actionId") or args.get("target")
                 if not action_id:
                     raise BridgeError("Missing required 'actionId' for kind='custom'")
-                return self._json_content(
-                    self.client.request("POST", "/plugins/action", {"id": args["id"], "actionId": action_id})
-                )
+                payload: dict[str, Any] = {"id": args["id"], "actionId": action_id}
+                if isinstance(args.get("args"), dict):
+                    payload["args"] = args["args"]
+                return self._json_content(self.client.request("POST", "/plugins/action", payload))
             target = args.get("target") or "default"
             return self._json_content(
                 self.client.request("POST", "/plugins/launch", {"id": args["id"], "target": target})
@@ -697,16 +1180,21 @@ class DiscratcherMcpServer:
                 req_id,
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": True},
+                        "resources": {"subscribe": False, "listChanged": True},
+                    },
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
                 },
             )
         if method == "ping":
             return self._ok(req_id, {})
         if method == "tools/list":
-            return self._ok(req_id, {"tools": mcp_tools_list()})
+            tools = self._compiled(allow_offline=True)[0]
+            return self._ok(req_id, {"tools": tools})
         if method == "resources/list":
-            return self._ok(req_id, {"resources": mcp_resources_list()})
+            resources = self._compiled(allow_offline=True)[2]
+            return self._ok(req_id, {"resources": resources})
         if method == "resources/read":
             uri = params.get("uri") if isinstance(params, dict) else None
             if not isinstance(uri, str) or not uri:
@@ -723,9 +1211,11 @@ class DiscratcherMcpServer:
             args = params.get("arguments") or {}
             if not isinstance(args, dict):
                 return self._error(req_id, -32602, "params.arguments must be an object")
-            known = {t["name"] for t in mcp_tools_list()}
-            if name not in known:
-                return self._error(req_id, -32602, f"Unknown tool: {name}")
+            tools, tool_dispatch, _res, _rs, _params = self._compiled(allow_offline=True)
+            if name not in _CORE_TOOL_NAMES and name not in tool_dispatch:
+                known = {t["name"] for t in tools}
+                if name not in known:
+                    return self._error(req_id, -32602, f"Unknown tool: {name}")
             try:
                 content = self.call_tool(name, args)
                 return self._ok(req_id, {"content": content, "isError": False})

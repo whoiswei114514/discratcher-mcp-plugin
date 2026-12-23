@@ -11,8 +11,9 @@ Standalone [Schema v1](https://github.com/whoiswei114514/Discratcher/blob/main/d
 Decouples MCP (`stdio` + `Streamable HTTP`) out of Discratcher core so AI assistants (Claude Desktop, Cursor, Antigravity, Codex, etc.) can:
 - Inspect live optical scenes, calibration presets, optical drives, and physics diagnostics (`discratcher_optical_advisor`)
 - Render simulated diffraction previews (`discratcher_render_preview` returning `image/png`)
-- Edit positions, crops, 3D models, flat pictures, and multi-frame sequences (`H1–H2` Uniform & Adaptive hogels, radial strips, sectors, spin, and extension fields)
+- Edit positions, crops, 3D models, flat pictures, and multi-frame sequences (plus any plugin-declared extension parameters)
 - Export hologram ISOs and burn calibrated DVDs (`discratcher_export_iso`, `discratcher_burn_design`)
+- **Zero-merge dynamic discovery of plugin-declared MCP tools, parameter extensions, and resources** from any enabled Schema v1 plugin (`uiPanels` auto-derivation + explicit `mcp` manifest declarations)
 - **Install, update, enable, configure, deploy host add-ons, launch, and run importers for external Schema v1 plugins** right from MCP (`discratcher_install_plugin`, `discratcher_deploy_plugin_addon`, `discratcher_launch_plugin`, etc.)
 
 ---
@@ -35,11 +36,12 @@ python3 mcp_server.py --stdio
 python3 mcp_server.py --http --host 127.0.0.1 --port 47831
 ```
 
-## Tools (32) & Resources (5)
+## Tools (32 Core + Dynamic Plugin Tools) & Resources (5 Core + Dynamic)
 
-- **Scene & Physics (22)**: `discratcher_status`, `discratcher_get_scene`, `discratcher_optical_advisor`, `discratcher_render_preview`, `discratcher_new_design`, `discratcher_set_params`, `discratcher_manage_position`, `discratcher_manage_crop`, `discratcher_import_model`, `discratcher_import_picture`, `discratcher_import_sequence`, `discratcher_update_item`, `discratcher_reorder_item`, `discratcher_remove_item`, `discratcher_set_lighting`, `discratcher_save_design`, `discratcher_open_design`, `discratcher_list_presets`, `discratcher_list_drives`, `discratcher_export_iso`, `discratcher_burn_status`, `discratcher_burn_design`.
-- **Plugin Management (10)**: `discratcher_list_plugins`, `discratcher_refresh_plugin_status`, `discratcher_install_plugin`, `discratcher_update_plugin`, `discratcher_remove_plugin`, `discratcher_set_plugin_enabled`, `discratcher_set_plugin_host_path`, `discratcher_deploy_plugin_addon`, `discratcher_launch_plugin`, `discratcher_import_plugin_file`.
-- **Resources (5)**: `discratcher://status`, `discratcher://scene`, `discratcher://presets`, `discratcher://parameters`, `discratcher://plugins`.
+- **Scene & Physics (22 Core)**: `discratcher_status`, `discratcher_get_scene`, `discratcher_optical_advisor`, `discratcher_render_preview`, `discratcher_new_design`, `discratcher_set_params`, `discratcher_manage_position`, `discratcher_manage_crop`, `discratcher_import_model`, `discratcher_import_picture`, `discratcher_import_sequence`, `discratcher_update_item`, `discratcher_reorder_item`, `discratcher_remove_item`, `discratcher_set_lighting`, `discratcher_save_design`, `discratcher_open_design`, `discratcher_list_presets`, `discratcher_list_drives`, `discratcher_export_iso`, `discratcher_burn_status`, `discratcher_burn_design`.
+- **Plugin Management (10 Core)**: `discratcher_list_plugins`, `discratcher_refresh_plugin_status`, `discratcher_install_plugin`, `discratcher_update_plugin`, `discratcher_remove_plugin`, `discratcher_set_plugin_enabled`, `discratcher_set_plugin_host_path`, `discratcher_deploy_plugin_addon`, `discratcher_launch_plugin`, `discratcher_import_plugin_file`.
+- **Resources (5 Core)**: `discratcher://status`, `discratcher://scene`, `discratcher://presets`, `discratcher://parameters` (live-merged with plugin extensions), `discratcher://plugins`.
+- **Plugin Self-Declared MCP Support**: External plugins declare their own MCP parameters, custom tools (`pluginAction`, `pluginLaunch`, `fileImport`, `sceneCommand`, allowlisted `bridgeHttp`), and `discratcher://plugin/<id>/...` resources directly inside `discratcher-plugin.json`. See the canonical [Discratcher Plugin Specification](https://github.com/whoiswei114514/Discratcher/blob/main/docs/PLUGIN_SPEC.md#d-mcp-declarative-mcp-support--zero-merge-extension-contract).
 
 ## License
 
