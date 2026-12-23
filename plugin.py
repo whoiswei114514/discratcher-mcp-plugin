@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,12 @@ def _daemon_pid() -> int | None:
 
 def _http_healthy() -> bool:
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/health", timeout=1.0) as resp:
+        with socket.create_connection(("127.0.0.1", HTTP_PORT), timeout=0.15):
+            pass
+    except OSError:
+        return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/health", timeout=0.5) as resp:
             return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
     except Exception:
         return False

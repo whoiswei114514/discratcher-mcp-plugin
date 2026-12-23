@@ -49,6 +49,17 @@ function Get-HttpDaemonPid {
 }
 
 function Test-HttpHealth {
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect("127.0.0.1", $HttpPort, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(120, $false)) { return $false }
+        $tcp.EndConnect($iar)
+    } catch {
+        return $false
+    } finally {
+        if ($tcp) { $tcp.Dispose() }
+    }
     try {
         $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$HttpPort/health" -TimeoutSec 1
         return [bool]($resp.ok)

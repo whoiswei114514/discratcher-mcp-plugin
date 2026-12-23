@@ -3,7 +3,7 @@
   "id": "discratcher-mcp-plugin",
   "name": "Discratcher MCP Server",
   "nameZh": "Discratcher MCP 服務端外掛",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "LicenseRef-GPLv3-NC-1.0",
   "author": "whoiswei114514",
   "repository": "https://github.com/whoiswei114514/discratcher-mcp-plugin",

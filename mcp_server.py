@@ -22,7 +22,7 @@ import urllib.request
 from typing import Any
 
 SERVER_NAME = "discratcher-mcp-plugin"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.1.1"
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 47831
