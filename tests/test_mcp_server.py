@@ -494,6 +494,54 @@ class DiscratcherMcpTests(unittest.TestCase):
                 srv.call_tool("discratcher_set_plugin_enabled", {"id": "demo-optics", "enabled": False})
                 self.assertNotIn("optics_run_action", [t["name"] for t in srv.handle_rpc({"jsonrpc": "2.0", "id": 100, "method": "tools/list"})["result"]["tools"]])
 
+    def test_uipanels_multi_slots_and_manage_position_lighting_fields(self) -> None:
+        tools = {t["name"]: t for t in mcp_server.mcp_tools_list()}
+        pos_props = tools["discratcher_manage_position"]["inputSchema"]["properties"]
+        self.assertIn("lampMm", pos_props)
+        self.assertIn("distanceMm", pos_props)
+
+        plugins = [
+            {
+                "enabled": True,
+                "platformSupported": True,
+                "installDir": "",
+                "manifest": {
+                    "apiVersion": 1,
+                    "id": "multi-slot-demo",
+                    "name": "Multi Slot Demo",
+                    "version": "1.0.0",
+                    "uiPanels": [
+                        {
+                            "slot": "animation",
+                            "slots": ["animation", "animationFrame"],
+                            "collapsibleInSlots": ["animationFrame"],
+                            "controls": [{"type": "toggle", "field": "hogelAdaptive", "label": "Adaptive", "default": False}],
+                        },
+                        {
+                            "slot": "groupLighting",
+                            "slots": ["groupLighting"],
+                            "controls": [
+                                {
+                                    "type": "presetButtons",
+                                    "field": "_groupPreset",
+                                    "buttons": [{"id": "grpFlash", "label": "Group Flash", "patch": {"lampMm": [0, 60, 280]}}],
+                                },
+                                {"type": "toggle", "field": "groupFiducial", "label": "Fiducial", "default": False},
+                            ],
+                        },
+                    ],
+                },
+            }
+        ]
+        compiled_tools, _td, _res, _rs, params = mcp_server.compile_plugin_mcp(plugins)
+        tmap = {t["name"]: t for t in compiled_tools}
+        self.assertIn("hogelAdaptive", tmap["discratcher_import_sequence"]["inputSchema"]["properties"])
+        self.assertIn("hogelAdaptive", tmap["discratcher_update_item"]["inputSchema"]["properties"]["patch"]["properties"])
+        self.assertIn("hogelAdaptive", params["slots"]["animationFrame"])
+        self.assertIn("groupFiducial", tmap["discratcher_set_lighting"]["inputSchema"]["properties"])
+        self.assertNotIn("groupFiducial", tmap["discratcher_set_params"]["inputSchema"]["properties"])
+        self.assertIn("grpFlash", params["lampPresets"])
+
 
 if __name__ == "__main__":
     unittest.main()

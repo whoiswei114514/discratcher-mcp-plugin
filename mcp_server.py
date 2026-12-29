@@ -48,7 +48,9 @@ _SLOT_TOOL_TARGETS: dict[str, list[tuple[str, str]]] = {
     "model": [("discratcher_import_model", "properties"), ("discratcher_update_item", "patch")],
     "picture": [("discratcher_import_picture", "properties"), ("discratcher_update_item", "patch")],
     "animation": [("discratcher_import_sequence", "properties"), ("discratcher_update_item", "patch")],
+    "animationFrame": [("discratcher_import_sequence", "properties"), ("discratcher_update_item", "patch")],
     "sceneLighting": [("discratcher_set_params", "properties"), ("discratcher_set_lighting", "properties")],
+    "groupLighting": [("discratcher_set_lighting", "properties")],
 }
 _PLUGIN_MUTATING_TOOLS = frozenset(
     {
@@ -275,6 +277,11 @@ def _core_tools_list() -> list[dict[str, Any]]:
                 "phiDeg": _prop_schema("number", "Position viewing azimuth (deg)."),
                 "spin": _prop_schema("boolean", "Enable full 360-degree spin solving."),
                 "neutral": _prop_schema("number", "Position neutral/chroma override."),
+                "lampMm": {
+                    "type": ["array", "null"],
+                    "description": "Optional per-position lamp [x, y, z] in mm (null to follow global scene lighting).",
+                },
+                "distanceMm": _prop_schema("number", "Optional per-position viewer distance in mm (150..600)."),
                 "index": _prop_schema("integer", "Target index for reorder."),
             },
             ["action"],
@@ -730,16 +737,21 @@ def compile_plugin_mcp(
                 for panel in panels:
                     if not isinstance(panel, dict):
                         continue
-                    slot = panel.get("slot")
-                    targets = _SLOT_TOOL_TARGETS.get(slot) if isinstance(slot, str) else None
+                    raw_slots: list[str] = []
+                    if isinstance(panel.get("slot"), str) and panel["slot"]:
+                        raw_slots.append(panel["slot"])
+                    if isinstance(panel.get("slots"), list):
+                        for s_item in panel["slots"]:
+                            if isinstance(s_item, str) and s_item and s_item not in raw_slots:
+                                raw_slots.append(s_item)
                     controls = panel.get("controls")
-                    if not isinstance(controls, list):
+                    if not isinstance(controls, list) or not raw_slots:
                         continue
                     for ctrl in controls:
                         if not isinstance(ctrl, dict):
                             continue
                         if ctrl.get("type") == "presetButtons":
-                            if slot == "sceneLighting" and isinstance(ctrl.get("buttons"), list):
+                            if any(s in ("sceneLighting", "groupLighting") for s in raw_slots) and isinstance(ctrl.get("buttons"), list):
                                 presets = parameters_doc.setdefault("lampPresets", {})
                                 for btn in ctrl["buttons"]:
                                     if isinstance(btn, dict) and isinstance(btn.get("id"), str) and isinstance(btn.get("patch"), dict):
@@ -750,21 +762,24 @@ def compile_plugin_mcp(
                             continue
                         schema, param_meta = derived
                         field = ctrl["field"]
-                        if isinstance(slot, str):
+                        seen_targets: set[tuple[str, str]] = set()
+                        for slot in raw_slots:
                             slots_params.setdefault(slot, {}).setdefault(field, param_meta)
-                        if not targets:
-                            continue
-                        for tname, location in targets:
-                            tool = tool_by_name.get(tname)
-                            if not tool:
-                                continue
-                            if location == "properties":
-                                tool["inputSchema"].setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
-                            elif location == "patch":
-                                patch_obj = tool["inputSchema"].setdefault("properties", {}).setdefault(
-                                    "patch", {"type": "object", "properties": {}, "additionalProperties": True}
-                                )
-                                patch_obj.setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
+                            for target in _SLOT_TOOL_TARGETS.get(slot) or ():
+                                if target in seen_targets:
+                                    continue
+                                seen_targets.add(target)
+                                tname, location = target
+                                tool = tool_by_name.get(tname)
+                                if not tool:
+                                    continue
+                                if location == "properties":
+                                    tool["inputSchema"].setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
+                                elif location == "patch":
+                                    patch_obj = tool["inputSchema"].setdefault("properties", {}).setdefault(
+                                        "patch", {"type": "object", "properties": {}, "additionalProperties": True}
+                                    )
+                                    patch_obj.setdefault("properties", {}).setdefault(field, copy.deepcopy(schema))
 
         # Layer 2a: explicit toolExtensions
         tool_exts = mcp_decl.get("toolExtensions")
